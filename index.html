@@ -199,6 +199,7 @@
       <div class="mode-toggle">
         <button class="mode-pill" id="modePartsBtn" data-mode="czesci">🔧 Części <span id="modePartsCount"></span></button>
         <button class="mode-pill" id="modeInksBtn" data-mode="atrament">🧴 Atramenty / rozpuszczalniki <span id="modeInksCount"></span></button>
+        <button class="mode-pill" id="modeOrderBtn" data-mode="zamowienie">📝 Do zamówienia <span id="modeOrderCount"></span></button>
       </div>
 
       <div class="field">
@@ -239,6 +240,13 @@
         </div>
         <div class="field checkbox-field">
           <label class="checkbox-label"><input type="checkbox" id="mixedCheckbox" checked> Atrament został zamieszany przed użyciem</label>
+        </div>
+      </div>
+
+      <div id="fieldsOrder" style="display:none;">
+        <div class="field">
+          <label>Uwagi (opcjonalnie)</label>
+          <input type="text" id="orderNoteInput" placeholder="np. zostało 2 sztuki, pilne" autocomplete="off">
         </div>
       </div>
 
@@ -287,6 +295,31 @@
     </div>
   </div>
 
+  <!-- LISTA DO ZAMÓWIENIA -->
+  <div class="panel" style="grid-column:1 / -1;">
+    <div class="panel-head">
+      <h2>Lista do zamówienia <span class="badge" id="orderPendingBadge">0</span></h2>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        <select id="orderStatusFilter" style="width:auto;padding:6px 10px;font-size:13px;">
+          <option value="pending">Do zamówienia</option>
+          <option value="ordered">Zamówione</option>
+          <option value="">Wszystkie</option>
+        </select>
+        <button class="btn btn-ghost btn-small" id="orderExportBtn">Eksport CSV</button>
+      </div>
+    </div>
+    <div class="panel-body">
+      <div class="scroll-table">
+        <div class="empty-state" id="orderEmpty">Brak pozycji na liście.</div>
+        <table id="orderTable" style="display:none;">
+          <thead><tr><th>Zgłoszono</th><th>Kod / produkt</th><th>Ilość</th><th>Zgłosił</th><th>Uwagi</th><th>Zamówione</th><th></th></tr></thead>
+          <tbody id="orderBody"></tbody>
+        </table>
+      </div>
+      <div class="small-note">Aby coś dodać: przełącz tryb „📝 Do zamówienia" nad polem skanowania, zeskanuj lub wpisz kod i zatwierdź.</div>
+    </div>
+  </div>
+
 </div>
 
 <div class="toast" id="toast"></div>
@@ -315,8 +348,8 @@ const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBh
    i data zatwierdzenia nie zmieniają się przy każdym wydruku, tylko wtedy,
    gdy dokument zostanie formalnie zaktualizowany. */
 const DOCUMENT_TITLE_PARTS = "Protokół pobrań części";
-const DOCUMENT_NUMBER_PARTS = "DT-E-014/R2";
-const DOCUMENT_APPROVAL_DATE_PARTS = "02.09.2026";
+const DOCUMENT_NUMBER_PARTS = "PPC/001/2026";
+const DOCUMENT_APPROVAL_DATE_PARTS = "28.08.2026";
 
 const DOCUMENT_TITLE_INKS = "Protokół pobrań atramentów i rozpuszczalników";
 const DOCUMENT_NUMBER_INKS = "PPA/001/2026";
@@ -331,6 +364,8 @@ let products = {};
 let employees = [], lines = [], devices = [];
 let cartParts = [];
 let cartInks = [];
+let cartOrders = [];
+let ordersCache = [];
 let currentMode = 'czesci'; // 'czesci' albo 'atrament' - przełącza się automatycznie po zeskanowaniu
 let issuesCache = [];
 let isAdmin = false;
@@ -551,26 +586,32 @@ document.addEventListener('click', async e=>{
   }
 });
 
-function activeCart(){ return currentMode === 'atrament' ? cartInks : cartParts; }
+function activeCart(){ return currentMode === 'atrament' ? cartInks : (currentMode === 'zamowienie' ? cartOrders : cartParts); }
+function clearActiveCart(){ if(currentMode==='atrament'){ cartInks = []; } else if(currentMode==='zamowienie'){ cartOrders = []; } else { cartParts = []; } }
 
 function setMode(mode, silent){
   currentMode = mode;
   $('modePartsBtn').classList.toggle('active', mode==='czesci');
   $('modeInksBtn').classList.toggle('active', mode==='atrament');
+  $('modeOrderBtn').classList.toggle('active', mode==='zamowienie');
   $('fieldsParts').style.display = mode==='czesci' ? 'block' : 'none';
   $('fieldsInks').style.display = mode==='atrament' ? 'block' : 'none';
+  $('fieldsOrder').style.display = mode==='zamowienie' ? 'block' : 'none';
+  $('confirmBtn').textContent = mode==='zamowienie' ? 'Zgłoś do zamówienia' : 'Zatwierdź pobranie';
   renderCart();
   if(!silent) saveCartToSession();
 }
 
 $('modePartsBtn').addEventListener('click', ()=> setMode('czesci'));
 $('modeInksBtn').addEventListener('click', ()=> setMode('atrament'));
+$('modeOrderBtn').addEventListener('click', ()=> setMode('zamowienie'));
 
 function addScanToCart(rawCode){
   const code = rawCode.trim();
   if(!code) return;
   const category = lookupCategory(code); // 'czesci' domyślnie, jeśli kod nieznany
-  setMode(category, true);
+  // w trybie "Do zamówienia" skan nie przełącza trybu - tryb wybiera się ręcznie
+  if(currentMode !== 'zamowienie'){ setMode(category, true); }
   const cart = activeCart();
   if(category === 'atrament' && cart.length === 0){ $('mixedCheckbox').checked = true; }
   const existing = cart.find(c => c.code.toLowerCase() === code.toLowerCase());
@@ -579,7 +620,7 @@ function addScanToCart(rawCode){
   renderCart();
 }
 function saveCartToSession(){
-  try{ sessionStorage.setItem('magazyn_cart', JSON.stringify({ parts: cartParts, inks: cartInks, mode: currentMode })); }catch(e){}
+  try{ sessionStorage.setItem('magazyn_cart', JSON.stringify({ parts: cartParts, inks: cartInks, orders: cartOrders, mode: currentMode })); }catch(e){}
 }
 function restoreCartFromSession(){
   try{
@@ -588,9 +629,10 @@ function restoreCartFromSession(){
       const parsed = JSON.parse(raw) || {};
       cartParts = parsed.parts || [];
       cartInks = parsed.inks || [];
+      cartOrders = parsed.orders || [];
       currentMode = parsed.mode || 'czesci';
     }
-  }catch(e){ cartParts = []; cartInks = []; }
+  }catch(e){ cartParts = []; cartInks = []; cartOrders = []; }
 }
 
 function renderCart(){
@@ -599,6 +641,8 @@ function renderCart(){
   const inksN = cartInks.reduce((a,c)=>a+c.qty,0);
   $('modePartsCount').textContent = partsN ? `(${partsN})` : '';
   $('modeInksCount').textContent = inksN ? `(${inksN})` : '';
+  const ordersN = cartOrders.reduce((a,c)=>a+c.qty,0);
+  $('modeOrderCount').textContent = ordersN ? `(${ordersN})` : '';
   $('cartCount').textContent = cart.reduce((a,c)=>a+c.qty,0) + ' szt. / ' + cart.length + ' poz.';
   if(cart.length===0){ $('cartEmpty').style.display='block'; $('cartTable').style.display='none'; return; }
   $('cartEmpty').style.display='none'; $('cartTable').style.display='table';
@@ -623,7 +667,7 @@ $('cartBody').addEventListener('click', e=>{
 $('clearCartBtn').addEventListener('click', ()=>{
   const cart = activeCart();
   if(cart.length && !confirm('Wyczyścić listę zeskanowanych pozycji?')) return;
-  if(currentMode==='atrament'){ cartInks = []; } else { cartParts = []; }
+  clearActiveCart();
   saveCartToSession(); renderCart(); focusScanSilently();
 });
 
@@ -634,6 +678,21 @@ $('confirmBtn').addEventListener('click', async ()=>{
   if(cart.length===0){ $('validationNote').textContent = 'Lista jest pusta — zeskanuj co najmniej jedną pozycję.'; return; }
   if(!employee){ $('validationNote').textContent = 'Wybierz pracownika.'; return; }
   if(!sb){ showToast('Brak konfiguracji bazy danych', true); return; }
+
+  if(currentMode === 'zamowienie'){
+    const note = $('orderNoteInput').value.trim() || null;
+    const orderRows = cart.map(item => ({ code: item.code, product_name: item.name || null, category: lookupCategory(item.code), qty: item.qty, reported_by: employee, note, status: 'pending' }));
+    const { data: od, error: oe } = await sb.from('order_requests').insert(orderRows).select();
+    if(oe){ showToast('Błąd zapisu: ' + oe.message, true); return; }
+    if(od && od.length){ ordersCache = [...od, ...ordersCache]; renderOrders(); }
+    cartOrders = [];
+    saveCartToSession(); renderCart();
+    $('employeeSelect').value = '';
+    $('orderNoteInput').value = '';
+    showToast('Dodano do listy zamówień (' + orderRows.length + ' poz.)');
+    focusScanSilently();
+    return;
+  }
 
   let rows;
   if(currentMode === 'atrament'){
@@ -1041,12 +1100,84 @@ function parseProductFile(file, category){
 
 /* ---------- REALTIME ---------- */
 if(sb){
+  sb.channel('orders-live').on('postgres_changes', {event:'*', schema:'public', table:'order_requests'}, () => loadOrders()).subscribe();
   sb.channel('issues-live').on('postgres_changes', {event:'*', schema:'public', table:'issues'}, () => loadIssues()).subscribe();
   sb.channel('employees-live').on('postgres_changes', {event:'*', schema:'public', table:'employees'}, () => loadEmployees()).subscribe();
   sb.channel('lines-live').on('postgres_changes', {event:'*', schema:'public', table:'lines'}, () => loadLines()).subscribe();
   sb.channel('devices-live').on('postgres_changes', {event:'*', schema:'public', table:'devices'}, () => loadDevices()).subscribe();
   sb.channel('products-live').on('postgres_changes', {event:'*', schema:'public', table:'products'}, () => loadProducts()).subscribe();
 }
+
+/* ---------- LISTA DO ZAMÓWIENIA ---------- */
+async function loadOrders(){
+  if(!sb) return;
+  const { data, error } = await sb.from('order_requests').select('*').order('created_at', {ascending:false}).limit(1000);
+  if(error){ showToast('Błąd wczytywania listy zamówień: '+error.message, true); return; }
+  ordersCache = data || [];
+  renderOrders();
+}
+
+function getFilteredOrders(){
+  const f = $('orderStatusFilter').value;
+  return ordersCache.filter(r => !f || r.status === f);
+}
+
+function renderOrders(){
+  const pending = ordersCache.filter(r => r.status === 'pending').length;
+  $('orderPendingBadge').textContent = pending;
+  const rows = getFilteredOrders();
+  if(rows.length===0){ $('orderEmpty').style.display='block'; $('orderTable').style.display='none'; return; }
+  $('orderEmpty').style.display='none'; $('orderTable').style.display='table';
+  $('orderBody').innerHTML = rows.map(r => `
+    <tr>
+      <td>${fmtDate(new Date(r.created_at))}</td>
+      <td><div class="code-cell"><span class="code-pill">${escapeHtml(r.code)}</span><button class="copy-btn" data-copy="${escapeHtml(r.code)}" title="Kopiuj kod"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg></button></div>${r.product_name ? `<span class="prod-name">${escapeHtml(r.product_name)}</span>` : ''}</td>
+      <td>${r.qty}</td>
+      <td>${escapeHtml(r.reported_by||'')}</td>
+      <td>${escapeHtml(r.note||'')}</td>
+      <td><input type="checkbox" class="order-check" data-id="${r.id}" ${r.status==='ordered'?'checked':''}></td>
+      <td><button class="btn btn-danger btn-small" data-id="${r.id}" data-act="del-order">Usuń</button></td>
+    </tr>`).join('');
+}
+
+$('orderStatusFilter').addEventListener('change', renderOrders);
+
+$('orderBody').addEventListener('change', async e=>{
+  const cb = e.target.closest('.order-check');
+  if(!cb) return;
+  const ordered = cb.checked;
+  const { error } = await sb.from('order_requests').update({ status: ordered ? 'ordered' : 'pending', ordered_at: ordered ? new Date().toISOString() : null }).eq('id', cb.dataset.id);
+  if(error){ showToast('Błąd: '+error.message, true); cb.checked = !ordered; return; }
+  const row = ordersCache.find(r => r.id === cb.dataset.id);
+  if(row){ row.status = ordered ? 'ordered' : 'pending'; }
+  renderOrders();
+});
+
+$('orderBody').addEventListener('click', async e=>{
+  const btn = e.target.closest('button[data-act="del-order"]');
+  if(!btn) return;
+  if(!confirm('Usunąć tę pozycję z listy do zamówienia?')) return;
+  const { error } = await sb.from('order_requests').delete().eq('id', btn.dataset.id);
+  if(error){ showToast('Błąd: '+error.message, true); return; }
+  ordersCache = ordersCache.filter(r => r.id !== btn.dataset.id);
+  renderOrders();
+});
+
+$('orderExportBtn').addEventListener('click', ()=>{
+  const rows = getFilteredOrders();
+  if(rows.length===0){ showToast('Brak danych do eksportu', true); return; }
+  const header = ['Zgłoszono','Kod','Nazwa','Ilość','Zgłosił','Uwagi','Status'];
+  const lines_ = rows.map(r => [
+    fmtDate(new Date(r.created_at)), r.code, r.product_name||'', r.qty, r.reported_by||'', r.note||'',
+    r.status==='ordered' ? 'Zamówione' : 'Do zamówienia'
+  ].map(v => `"${String(v).replace(/"/g,'""')}"`).join(';'));
+  const csv = [header.join(';'), ...lines_].join('\n');
+  const blob = new Blob(['\ufeff'+csv], {type:'text/csv;charset=utf-8;'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a'); a.href = url;
+  a.download = 'do_zamowienia_' + new Date().toISOString().slice(0,10) + '.csv';
+  a.click(); URL.revokeObjectURL(url);
+});
 
 /* ---------- INIT ---------- */
 async function init(){
@@ -1058,7 +1189,7 @@ async function init(){
     isAdmin = !!session;
     updateAdminUI();
   }
-  await Promise.all([loadProducts(), loadEmployees(), loadLines(), loadDevices(), loadIssues(), loadCompanyLogo()]);
+  await Promise.all([loadProducts(), loadEmployees(), loadLines(), loadDevices(), loadIssues(), loadOrders(), loadCompanyLogo()]);
 }
 init();
 
@@ -1070,6 +1201,7 @@ setInterval(()=>{
   loadLines();
   loadDevices();
   loadIssues();
+  loadOrders();
   loadCompanyLogo();
 }, 5 * 60 * 1000);
 
